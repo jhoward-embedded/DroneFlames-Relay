@@ -1,0 +1,6 @@
+; Standalone DroneFlames relay server. Run headless with
+; godot --headless --path . --script net/server/signal_server.gd -- --port=10000 --bind=0.0.0.0 --behind-proxy --no-auth
+config_version=5
+
+[application]
+config/name="DroneFlames Relay"
