@@ -6,6 +6,8 @@ ARG GODOT_VERSION=4.7.2
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl unzip \
+      libfontconfig1 libfreetype6 libpulse0 libdbus-1-3 libxkbcommon0 \
+      libwayland-client0 libwayland-cursor0 libwayland-egl1 libxext6 libxrender1 \
       libx11-6 libxcursor1 libxi6 libxinerama1 libxrandr2 libgl1 libasound2 libudev1 \
  && curl -fsSL "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip" -o /tmp/godot.zip \
  && unzip -q /tmp/godot.zip -d /usr/local/bin \
