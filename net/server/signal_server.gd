@@ -26,6 +26,12 @@ var conn_per_ip: int = MAX_CONN_PER_IP
 var rooms_per_ip: int = MAX_ROOMS_PER_IP
 
 var _tcp: = TCPServer.new()
+var _public_tcp: = TCPServer.new()
+var _proxy: Array = []
+var _port: int = 10000
+const PROXY_READING: int = 0
+const PROXY_CONNECTING: int = 1
+const PROXY_PIPING: int = 2
 var _tls: TLSOptions = null
 var _pending: Array = []
 var _clients: Dictionary = {}
@@ -117,11 +123,27 @@ func _initialize() -> void :
 			quit(1)
 			return
 		_tls = TLSOptions.server(k, c)
-	var err: int = _tcp.listen(port, bind)
-	if err != OK:
-		printerr("[Signal] cannot listen on %d: %s" % [port, error_string(err)])
-		quit(1)
-		return
+	_port = port
+	if _tls != null:
+		# Direct TLS: the relay terminates TLS itself, so it listens on the public port.
+		var err: int = _tcp.listen(port, bind)
+		if err != OK:
+			printerr("[Signal] cannot listen on %d: %s" % [port, error_string(err)])
+			quit(1)
+			return
+	else:
+		# Behind a TLS-terminating proxy (Render): answer plain HTTP probes on the
+		# public port and forward WebSocket upgrades to an internal listener.
+		var perr: int = _public_tcp.listen(port, bind)
+		if perr != OK:
+			printerr("[Signal] cannot listen on %d: %s" % [port, error_string(perr)])
+			quit(1)
+			return
+		var werr: int = _tcp.listen(port + 1, "127.0.0.1")
+		if werr != OK:
+			printerr("[Signal] cannot listen on %d: %s" % [port + 1, error_string(werr)])
+			quit(1)
+			return
 	
 	_init_users_db()
 	
@@ -285,7 +307,94 @@ func _public_user(u: Dictionary, viewer: Dictionary = {}) -> Dictionary:
 	}
 
 
+## Public-port proxy: answer plain HTTP probes (Render sends HEAD/GET) and
+## forward real WebSocket upgrades to the internal listener on port + 1.
+func _proxy_poll() -> void:
+	while _public_tcp.is_connection_available():
+		var client: StreamPeerTCP = _public_tcp.take_connection()
+		_proxy.append([client, null, PackedByteArray(), PROXY_READING, Time.get_ticks_msec()])
+	for i in range(_proxy.size() - 1, -1, -1):
+		var pr: Array = _proxy[i]
+		var client: StreamPeerTCP = pr[0]
+		var upstream: StreamPeerTCP = pr[1]
+		var buf: PackedByteArray = pr[2]
+		var state: int = pr[3]
+		var t0: int = pr[4]
+		client.poll()
+		var cst: int = client.get_status()
+		if cst == StreamPeerTCP.STATUS_ERROR:
+			_proxy_close(i)
+			continue
+		if cst != StreamPeerTCP.STATUS_CONNECTED:
+			continue
+		if state == PROXY_READING:
+			if client.get_available_bytes() > 0:
+				var got: Array = client.get_data(client.get_available_bytes())
+				if got[0] == OK:
+					buf.append_array(got[1])
+					pr[2] = buf
+			var head_end: int = buf.get_string_from_utf8().find("\r\n\r\n")
+			if head_end < 0:
+				if Time.get_ticks_msec() - t0 > 8000:
+					_proxy_close(i)
+				continue
+			var head: String = buf.slice(0, head_end).get_string_from_utf8()
+			var req: PackedStringArray = head.split("\r\n")[0].split(" ")
+			var is_ws: bool = req.size() >= 2 and req[0] == "GET" and head.to_lower().contains("upgrade: websocket")
+			if not is_ws:
+				var body: String = "DroneFlames relay"
+				var resp: String = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % body.to_utf8_buffer().size()
+				if req[0] != "HEAD":
+					resp += body
+				client.put_data(resp.to_utf8_buffer())
+				_event("http_probe", {"ip": String(client.get_connected_host()), "method": req[0]})
+				_proxy_close(i)
+				continue
+			upstream = StreamPeerTCP.new()
+			if upstream.connect_to_host("127.0.0.1", _port + 1) != OK:
+				_proxy_close(i)
+				continue
+			pr[1] = upstream
+			pr[3] = PROXY_CONNECTING
+			pr[4] = Time.get_ticks_msec()
+			continue
+		if state == PROXY_CONNECTING:
+			upstream.poll()
+			if upstream.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+				upstream.put_data(buf)
+				pr[2] = PackedByteArray()
+				pr[3] = PROXY_PIPING
+			elif upstream.get_status() == StreamPeerTCP.STATUS_ERROR or Time.get_ticks_msec() - t0 > 8000:
+				_proxy_close(i)
+			continue
+		if state == PROXY_PIPING:
+			if client.get_available_bytes() > 0:
+				var got: Array = client.get_data(client.get_available_bytes())
+				if got[0] == OK and got[1].size() > 0:
+					upstream.put_data(got[1])
+			upstream.poll()
+			if upstream.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+				_proxy_close(i)
+				continue
+			if upstream.get_available_bytes() > 0:
+				var got2: Array = upstream.get_data(upstream.get_available_bytes())
+				if got2[0] == OK and got2[1].size() > 0:
+					client.put_data(got2[1])
+
+
+func _proxy_close(i: int) -> void:
+	var pr: Array = _proxy[i]
+	var client: StreamPeerTCP = pr[0]
+	var upstream: StreamPeerTCP = pr[1]
+	if client != null:
+		client.disconnect_from_host()
+	if upstream != null:
+		upstream.disconnect_from_host()
+	_proxy.remove_at(i)
+
+
 func _process(delta: float) -> bool:
+	_proxy_poll()
 	while _tcp.is_connection_available():
 		var tcp: StreamPeerTCP = _tcp.take_connection()
 		var ip: String = tcp.get_connected_host()
